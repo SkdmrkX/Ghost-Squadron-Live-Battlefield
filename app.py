@@ -35,7 +35,9 @@ INGEST_KEY=os.getenv('INGEST_KEY','')
 campaign={'zones':{},'updated':0}
 mission={'units':[], 'updated':0}
 TELEMETRY_KEY=os.getenv('TELEMETRY_KEY','')
+saved={'units':[], 'updated':0, 'received':0, 'missions':[], 'defenses':{}}
 def snapshot():
+ if MODE=='saved': return dict(mode='saved',status=('waiting for save' if not saved['received'] else 'saved snapshot' if time.time()-saved['received']<90 else 'forwarder offline'),**saved)
  if time.time()-mission['updated']<35: return dict(mode='live',status='receiving',**mission)
  return feed.snapshot()
 
@@ -81,9 +83,11 @@ async def demo():
   await asyncio.sleep(.5)
 @asynccontextmanager
 async def lifespan(app):
- if MODE not in ('demo','live') or (MODE=='live' and not HOST): raise RuntimeError('Live mode requires TACVIEW_HOST')
+ if MODE not in ('demo','live','saved') or (MODE=='live' and not HOST): raise RuntimeError('Live mode requires TACVIEW_HOST')
  log.info('Battlefield startup: mode=%s; spectator password enabled=%s', MODE, bool(KEY))
- task=asyncio.create_task(demo() if MODE=='demo' else live()); yield; task.cancel()
+ task=asyncio.create_task(demo() if MODE=='demo' else live()) if MODE!='saved' else None
+ yield
+ if task: task.cancel()
 app=FastAPI(lifespan=lifespan)
 @app.get('/config')
 def config(): return {'password_required':bool(KEY)}
@@ -97,7 +101,7 @@ async def update_campaign(request:Request):
 @app.get('/')
 def index(): return FileResponse(os.path.join(os.path.dirname(__file__),'index.html'))
 @app.get('/health')
-def health(): return {'mode':MODE,'status':snapshot()['status'],'mission_updated':mission['updated']}
+def health(): return {'mode':MODE,'status':snapshot()['status'],'mission_updated':mission['updated'],'saved_updated':saved['updated'],'saved_received':saved['received'],'saved_units':len(saved['units'])}
 @app.websocket('/ws')
 async def ws(s:WebSocket):
  await s.accept()
@@ -123,3 +127,28 @@ async def telemetry(request:Request):
   clean.append({k:u[k] for k in ('id','name','pilot','type','color','lat','lon','alt','heading')})
  mission.update(units=clean,updated=time.time())
  return {'ok':True,'units':len(clean)}
+
+@app.post('/saved')
+async def ingest_saved(request:Request):
+ key=os.getenv('BATTLEFIELD_KEY','')
+ if not key or not secrets.compare_digest(request.headers.get('authorization',''),'Bearer '+key): raise HTTPException(403)
+ raw=await request.body()
+ if len(raw)>2000000: raise HTTPException(413)
+ import json
+ try:
+  d=json.loads(raw); zones=d['zones']; units=d['units']; stamp=d['source_updated']; missions=d['missions']; defenses=d['defenses']
+  assert type(stamp) in (int,float) and math.isfinite(stamp) and 0<stamp<=time.time()+300
+  assert isinstance(zones,dict) and len(zones)<=500 and all(isinstance(k,str) and type(v) is int and v in (0,1,2) for k,v in zones.items())
+  assert isinstance(units,list) and len(units)<=5000
+  for u in units:
+   assert all(isinstance(u[k],str) for k in ('id','name','pilot','color','type'))
+   assert all(type(u[k]) in (int,float) and math.isfinite(u[k]) for k in ('lat','lon','alt'))
+   assert -90<=u['lat']<=90 and -180<=u['lon']<=180
+   assert u['heading'] is None or (type(u['heading']) in (int,float) and math.isfinite(u['heading']))
+  assert isinstance(missions,list) and all(isinstance(m,str) for m in missions) and isinstance(defenses,dict)
+  assert all(isinstance(v,dict) and all(isinstance(k,str) and type(n) is int and n>=0 for k,n in v.items()) for v in defenses.values())
+ except (ValueError,KeyError,TypeError,AssertionError): raise HTTPException(400)
+ if stamp<saved['updated']: raise HTTPException(409)
+ saved.update(units=units,updated=stamp,received=time.time(),missions=missions,defenses=defenses)
+ campaign.update(zones=zones,updated=stamp)
+ return {'ok':True,'units':len(units)}
