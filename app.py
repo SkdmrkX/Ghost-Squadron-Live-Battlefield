@@ -1,4 +1,5 @@
-import asyncio, os, time, math, zlib, re, secrets
+import asyncio, os, time, math, zlib, re, secrets, logging
+log=logging.getLogger("uvicorn.error")
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException
 from fastapi.responses import FileResponse
@@ -42,18 +43,23 @@ async def live():
   w=None
   try:
    feed.status='connecting'; feed.units.clear(); feed.updated=0; feed.lon=feed.lat=0
+   log.info('Tacview: connecting to %s:%s', HOST, PORT)
    r,w=await asyncio.wait_for(asyncio.open_connection(HOST,PORT),10)
+   log.info('Tacview: TCP connected; waiting for protocol handshake')
    p=os.getenv('TACVIEW_PASSWORD','').encode('utf-16le'); h=(crc64(p) if attempt%2==0 else zlib.crc32(p)) if p else 0
    w.write(f'XtraLib.Stream.0\nTacview.RealTimeTelemetry.0\nGhost Squadron\n{h:x}\0'.encode()); await w.drain()
    hello=await asyncio.wait_for(r.readuntil(b'\0'),10)
    if not hello.startswith(b'XtraLib.Stream.0\nTacview.RealTimeTelemetry.0\n'): raise ValueError('protocol')
+   log.info('Tacview: handshake received')
    while True:
-    line=await r.readline()
+    line=await asyncio.wait_for(r.readline(),30)
     if not line: raise EOFError()
     try: feed.line(line.decode('utf-8',errors='replace').strip())
     except ValueError: continue
     feed.status='receiving'
-  except Exception: feed.status='disconnected'; attempt+=1
+  except Exception as exc:
+   log.warning('Tacview connection failed: %s: %s', type(exc).__name__, str(exc))
+   feed.status='disconnected'; attempt+=1
   finally:
    if w: w.close()
   await asyncio.sleep(5)
@@ -66,7 +72,8 @@ async def demo():
   await asyncio.sleep(.5)
 @asynccontextmanager
 async def lifespan(app):
- if MODE not in ('demo','live') or (MODE=='live' and (not HOST or not KEY)): raise RuntimeError('Live mode requires TACVIEW_HOST and VIEW_KEY')
+ if MODE not in ('demo','live') or (MODE=='live' and not HOST): raise RuntimeError('Live mode requires TACVIEW_HOST')
+ log.info('Battlefield startup: mode=%s; spectator password enabled=%s', MODE, bool(KEY))
  task=asyncio.create_task(demo() if MODE=='demo' else live()); yield; task.cancel()
 app=FastAPI(lifespan=lifespan)
 @app.get('/')
