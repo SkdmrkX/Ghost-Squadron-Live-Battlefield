@@ -33,6 +33,11 @@ class Feed:
 feed=Feed()
 INGEST_KEY=os.getenv('INGEST_KEY','')
 campaign={'zones':{},'updated':0}
+mission={'units':[], 'updated':0}
+TELEMETRY_KEY=os.getenv('TELEMETRY_KEY','')
+def snapshot():
+ if time.time()-mission['updated']<35: return dict(mode='live',status='receiving',**mission)
+ return feed.snapshot()
 
 
 def crc64(b):
@@ -92,7 +97,7 @@ async def update_campaign(request:Request):
 @app.get('/')
 def index(): return FileResponse(os.path.join(os.path.dirname(__file__),'index.html'))
 @app.get('/health')
-def health(): return {'mode':MODE,'status':feed.status}
+def health(): return {'mode':MODE,'status':snapshot()['status'],'mission_updated':mission['updated']}
 @app.websocket('/ws')
 async def ws(s:WebSocket):
  await s.accept()
@@ -100,5 +105,21 @@ async def ws(s:WebSocket):
   supplied=await asyncio.wait_for(s.receive_text(),10)
   if KEY and not secrets.compare_digest(supplied,KEY): await s.close(code=1008); return
   while True:
-   await s.send_json({**feed.snapshot(), 'campaign':campaign}); await asyncio.sleep(.5)
+   await s.send_json({**snapshot(), 'campaign':campaign}); await asyncio.sleep(.5)
  except (WebSocketDisconnect,RuntimeError,asyncio.TimeoutError): pass
+
+@app.post('/telemetry')
+async def telemetry(request:Request):
+ if not TELEMETRY_KEY or not secrets.compare_digest(request.headers.get('authorization',''),'Bearer '+TELEMETRY_KEY): raise HTTPException(403)
+ raw=await request.body()
+ if len(raw)>4000000: raise HTTPException(413)
+ import json
+ try: data=json.loads(raw); units=data['units']; assert isinstance(units,list) and len(units)<=15000
+ except (ValueError,KeyError,TypeError,AssertionError): raise HTTPException(400)
+ clean=[]
+ for u in units:
+  if not isinstance(u,dict) or not all(isinstance(u.get(k),str) for k in ('id','name','pilot','type','color')): raise HTTPException(400)
+  if not all(type(u.get(k)) in (int,float) and math.isfinite(u[k]) for k in ('lat','lon','alt','heading')): raise HTTPException(400)
+  clean.append({k:u[k] for k in ('id','name','pilot','type','color','lat','lon','alt','heading')})
+ mission.update(units=clean,updated=time.time())
+ return {'ok':True,'units':len(clean)}
