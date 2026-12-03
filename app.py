@@ -1,0 +1,84 @@
+import asyncio, os, time, math, zlib, re, secrets
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, HTTPException
+from fastapi.responses import FileResponse
+MODE=os.getenv('MODE','demo'); HOST=os.getenv('TACVIEW_HOST',''); KEY=os.getenv('VIEW_KEY',''); PORT=int(os.getenv('TACVIEW_PORT','42674'))
+class Feed:
+ def __init__(self): self.units={}; self.lon=0; self.lat=0; self.status='waiting'; self.updated=0
+ def line(self,line):
+  if line.startswith('#'): self.updated=time.time(); return
+  if line.startswith('-'): self.units.pop(line[1:].strip(),None); return
+  parts=re.split(r'(?<!\\),',line); ident=parts[0]
+  if not re.fullmatch('[0-9a-fA-F]+',ident): return
+  props=dict(p.split('=',1) for p in parts[1:] if '=' in p)
+  if ident=='0':
+   for k,a in [('ReferenceLongitude','lon'),('ReferenceLatitude','lat')]:
+    if k in props: setattr(self,a,float(props[k]))
+   return
+  u=self.units.setdefault(ident,{'id':ident,'t':[]})
+  for k,v in props.items():
+   if k=='T':
+    for i,x in enumerate(v.split('|')):
+     while len(u['t'])<=i: u['t'].append(None)
+     if x: u['t'][i]=float(x)
+   else: u[k]=v
+ def snapshot(self):
+  out=[]
+  for u in self.units.values():
+   t=u['t']; typ=u.get('Type','')
+   if len(t)<2 or None in t[:2] or not any(x in typ for x in ('Air','Ground','Sea')): continue
+   out.append(dict(id=u['id'],lon=self.lon+t[0],lat=self.lat+t[1],alt=t[2] if len(t)>2 else None,heading=t[5] if len(t)>5 else None,name=u.get('Name','Unknown'),pilot=u.get('Pilot',''),color=u.get('Color','Gray'),type=typ,speed=u.get('IAS')))
+  return dict(mode=MODE,status=self.status,updated=self.updated,units=out)
+feed=Feed()
+def crc64(b):
+ c=0
+ for x in b:
+  c^=x<<56
+  for _ in range(8): c=((c<<1)^ (0x42F0E1EBA9EA3693 if c>>63 else 0))&0xffffffffffffffff
+ return c
+async def live():
+ attempt=0
+ while True:
+  w=None
+  try:
+   feed.status='connecting'; feed.units.clear(); feed.updated=0; feed.lon=feed.lat=0
+   r,w=await asyncio.wait_for(asyncio.open_connection(HOST,PORT),10)
+   p=os.getenv('TACVIEW_PASSWORD','').encode('utf-16le'); h=(crc64(p) if attempt%2==0 else zlib.crc32(p)) if p else 0
+   w.write(f'XtraLib.Stream.0\nTacview.RealTimeTelemetry.0\nGhost Squadron\n{h:x}\0'.encode()); await w.drain()
+   hello=await asyncio.wait_for(r.readuntil(b'\0'),10)
+   if not hello.startswith(b'XtraLib.Stream.0\nTacview.RealTimeTelemetry.0\n'): raise ValueError('protocol')
+   while True:
+    line=await r.readline()
+    if not line: raise EOFError()
+    try: feed.line(line.decode('utf-8',errors='replace').strip())
+    except ValueError: continue
+    feed.status='receiving'
+  except Exception: feed.status='disconnected'; attempt+=1
+  finally:
+   if w: w.close()
+  await asyncio.sleep(5)
+async def demo():
+ while True:
+  now=time.time(); feed.status='simulation'; feed.updated=now
+  for i in range(8):
+   a=now/90+i; air=i<6
+   feed.units[str(i+1)]={'id':str(i+1),'t':[-0.8+i*.14+(.12 if air else .02)*math.cos(a),49.25+(.1 if air else .02)*math.sin(a),1800+i*200 if air else 0,0,0,(math.degrees(-a)+360)%360], 'Name':['P-51D','Spitfire','P-47D','Bf 109','Fw 190','Bf 109','Sherman','Panzer'][i],'Pilot':f'Demo Pilot {i+1}' if air else '', 'Color':'Blue' if i in (0,1,2,6) else 'Red','Type':'Air+FixedWing' if air else 'Ground+Armor'}
+  await asyncio.sleep(.5)
+@asynccontextmanager
+async def lifespan(app):
+ if MODE not in ('demo','live') or (MODE=='live' and (not HOST or not KEY)): raise RuntimeError('Live mode requires TACVIEW_HOST and VIEW_KEY')
+ task=asyncio.create_task(demo() if MODE=='demo' else live()); yield; task.cancel()
+app=FastAPI(lifespan=lifespan)
+@app.get('/')
+def index(): return FileResponse(os.path.join(os.path.dirname(__file__),'index.html'))
+@app.get('/health')
+def health(): return {'mode':MODE,'status':feed.status}
+@app.websocket('/ws')
+async def ws(s:WebSocket):
+ await s.accept()
+ try:
+  supplied=await asyncio.wait_for(s.receive_text(),10)
+  if KEY and not secrets.compare_digest(supplied,KEY): await s.close(code=1008); return
+  while True:
+   await s.send_json(feed.snapshot()); await asyncio.sleep(.5)
+ except (WebSocketDisconnect,RuntimeError,asyncio.TimeoutError): pass
