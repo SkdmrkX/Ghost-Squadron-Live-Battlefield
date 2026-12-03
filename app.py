@@ -31,6 +31,10 @@ class Feed:
    out.append(dict(id=u['id'],lon=self.lon+t[0],lat=self.lat+t[1],alt=t[2] if len(t)>2 else None,heading=t[5] if len(t)>5 else None,name=u.get('Name','Unknown'),pilot=u.get('Pilot',''),color=u.get('Color','Gray'),type=typ,speed=u.get('IAS')))
   return dict(mode=MODE,status=self.status,updated=self.updated,units=out)
 feed=Feed()
+INGEST_KEY=os.getenv('INGEST_KEY','')
+campaign={'zones':{},'updated':0}
+
+
 def crc64(b):
  c=0
  for x in b:
@@ -59,7 +63,7 @@ async def live():
     feed.status='receiving'
   except Exception as exc:
    log.warning('Tacview connection failed: %s: %s', type(exc).__name__, str(exc))
-   feed.status='disconnected'; attempt+=1
+   feed.status='disconnected'; feed.units.clear(); attempt+=1
   finally:
    if w: w.close()
   await asyncio.sleep(5)
@@ -76,6 +80,15 @@ async def lifespan(app):
  log.info('Battlefield startup: mode=%s; spectator password enabled=%s', MODE, bool(KEY))
  task=asyncio.create_task(demo() if MODE=='demo' else live()); yield; task.cancel()
 app=FastAPI(lifespan=lifespan)
+@app.get('/config')
+def config(): return {'password_required':bool(KEY)}
+@app.post('/campaign')
+async def update_campaign(request:Request):
+ if not INGEST_KEY or not secrets.compare_digest(request.headers.get('authorization',''), 'Bearer '+INGEST_KEY): raise HTTPException(403)
+ data=await request.json(); zones=data.get('zones') if isinstance(data,dict) else None
+ if not isinstance(zones,dict) or len(zones)>500 or any(not isinstance(k,str) or type(v) is not int or v not in (0,1,2) for k,v in zones.items()): raise HTTPException(400,'Expected zones mapping to coalition 0, 1 or 2')
+ campaign.update(zones=zones,updated=time.time()); return {'ok':True,'zones':len(zones)}
+
 @app.get('/')
 def index(): return FileResponse(os.path.join(os.path.dirname(__file__),'index.html'))
 @app.get('/health')
@@ -87,5 +100,5 @@ async def ws(s:WebSocket):
   supplied=await asyncio.wait_for(s.receive_text(),10)
   if KEY and not secrets.compare_digest(supplied,KEY): await s.close(code=1008); return
   while True:
-   await s.send_json(feed.snapshot()); await asyncio.sleep(.5)
+   await s.send_json({**feed.snapshot(), 'campaign':campaign}); await asyncio.sleep(.5)
  except (WebSocketDisconnect,RuntimeError,asyncio.TimeoutError): pass
