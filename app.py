@@ -101,7 +101,7 @@ async def update_campaign(request:Request):
 @app.get('/')
 def index(): return FileResponse(os.path.join(os.path.dirname(__file__),'index.html'))
 @app.get('/health')
-def health(): return {'mode':MODE,'status':snapshot()['status'],'mission_updated':mission['updated'],'saved_updated':saved['updated'],'saved_received':saved['received'],'saved_units':len(saved['units'])}
+def health(): return {'mode':MODE,'status':snapshot()['status'],'mission_updated':mission['updated'],'saved_updated':saved['updated'],'saved_received':saved['received'],'saved_units':len(saved['units']), 'saved_players':sum(bool(u.get('pilot')) for u in saved['units']), 'saved_ai_aircraft':sum('Air' in u['type'] and not u.get('pilot') for u in saved['units']), 'saved_ground':sum('Ground' in u['type'] for u in saved['units']), 'saved_ships':sum('Sea' in u['type'] for u in saved['units'])}
 @app.websocket('/ws')
 async def ws(s:WebSocket):
  await s.accept()
